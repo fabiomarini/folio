@@ -47,6 +47,8 @@ func (d *Document) PageTextInfo(i int) (PageTextInfo, error) {
 	if i < 0 || i >= d.PageCount() {
 		return PageTextInfo{}, fmt.Errorf("folio: page %d out of range (0..%d)", i, d.PageCount()-1)
 	}
+	pdfiumMu.Lock()
+	defer pdfiumMu.Unlock()
 	page := fpdfLoadPage(d.doc, i)
 	if page == nil {
 		return PageTextInfo{}, fmt.Errorf("folio: load page %d for text failed", i)

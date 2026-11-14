@@ -6,6 +6,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"sync"
 	"unsafe"
 )
 
@@ -28,6 +29,27 @@ type Renderer struct {
 	dpi     float64
 	libPath string
 }
+
+// pdfiumMu serializes every call into the pdfium C library.
+//
+// The prebuilt libpdfium is NOT built with enable_thread_safety (this build
+// does not even export FPDF_GetFeatureList, so the capability cannot be
+// detected at runtime). Its caches and default allocator are process-global,
+// so two concurrent FFI calls — even on different documents — race and crash
+// the process (SIGSEGV/SIGBUS inside FPDF_RenderPageBitmapWithMatrix).
+//
+// Holding this lock across each public operation makes folio safe to call from
+// multiple goroutines and bounds memory to a single in-flight render: scale
+// throughput by parallelising the CPU work you do on the returned image
+// (decoding, OCR), not by rendering pages concurrently.
+var pdfiumMu sync.Mutex
+
+// renderScratch is the reusable bitmap buffer for RenderPage. Because renders
+// are serialized by pdfiumMu, one buffer serves the whole process; it is grown
+// on demand and reused, eliminating the per-render multi-megabyte allocation.
+// bgraToImage copies the pixels into the returned image, so the scratch is
+// free to reuse as soon as RenderPage returns.
+var renderScratch []byte
 
 // New creates a Renderer, applying defaults to zero-valued options.
 func New(opts Options) *Renderer {
@@ -59,6 +81,8 @@ func (r *Renderer) OpenDocument(path string) (*Document, error) {
 	if err := bind(libPath); err != nil {
 		return nil, err
 	}
+	pdfiumMu.Lock()
+	defer pdfiumMu.Unlock()
 	doc := fpdfLoadDocument(path, nil)
 	if doc == nil {
 		return nil, fmt.Errorf("open %q: pdfium failed to load document (encrypted or corrupt?)", path)
@@ -81,6 +105,8 @@ func (d *Document) RenderPage(i int) (image.Image, error) {
 	if i < 0 || i >= n {
 		return nil, fmt.Errorf("page %d out of range [0,%d)", i, n)
 	}
+	pdfiumMu.Lock()
+	defer pdfiumMu.Unlock()
 	page := fpdfLoadPage(d.doc, i)
 	if page == nil {
 		return nil, fmt.Errorf("load page %d: pdfium failed", i)
@@ -106,7 +132,11 @@ func (d *Document) RenderPage(i int) (image.Image, error) {
 	sy := float64(h) / hPt
 
 	stride := w * 4
-	buf := make([]byte, stride*h)
+	need := stride * h
+	if cap(renderScratch) < need {
+		renderScratch = make([]byte, need)
+	}
+	buf := renderScratch[:need]
 	bmp := fpdfBmpCreateEx(w, h, bitmapBGRA, buf, stride)
 	if bmp == nil {
 		return nil, fmt.Errorf("create %dx%d bitmap: pdfium failed", w, h)
@@ -125,6 +155,8 @@ func (d *Document) RenderPage(i int) (image.Image, error) {
 
 // Close releases the document's native resources. It is idempotent.
 func (d *Document) Close() error {
+	pdfiumMu.Lock()
+	defer pdfiumMu.Unlock()
 	if d.doc != nil {
 		fpdfDestroyDoc(d.doc)
 		d.doc = nil

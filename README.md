@@ -161,8 +161,18 @@ route those to VLM. This is detection only — folio does not extract the text.
 - A `Renderer` is safe to share across goroutines.
 - A `Document` is **not** safe for concurrent use — render one page at a time
   from a single goroutine.
-- Multiple `Document`s **can** be processed in parallel (each on its own
-  goroutine), matching PDFium's one-document-per-thread model.
+- folio serializes every call into PDFium behind a process-wide lock, so it is
+  **safe to open and render different documents from many goroutines** — but
+  rendering is *serialized, not parallel*. The bundled `libpdfium` is not built
+  with `enable_thread_safety`, so two concurrent PDFium calls would crash the
+  process (`SIGSEGV`/`SIGBUS` inside `FPDF_RenderPageBitmapWithMatrix`); the
+  internal lock prevents that and bounds memory to a single in-flight render.
+
+Scale throughput by parallelising the CPU work you do on the rendered image
+(barcode decoding, OCR, hashing) across workers, not by rendering concurrently.
+Footprint is dominated by the full-page RGBA buffer (~35 MB for A4 at 300 DPI):
+folio reuses one buffer across renders, and you keep memory flat by decoding and
+releasing each page before rendering the next.
 
 ## Library location
 
