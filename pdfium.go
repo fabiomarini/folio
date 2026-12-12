@@ -62,11 +62,15 @@ var (
 	fpdfTextGetUnicode    func(textpage unsafe.Pointer, index int) uint32
 	fpdfTextGetCharBox    func(textpage unsafe.Pointer, index int, left, right, bottom, top *float64) int
 	fpdfTextGetCharOrigin func(textpage unsafe.Pointer, index int, x, y *float64) int
-	fpdfTextGetFontSize   func(textpage unsafe.Pointer, index int) float64
-	fpdfTextGetFontInfo   func(textpage unsafe.Pointer, index int, buffer unsafe.Pointer, buflen uintptr, flags *int) uintptr
-	fpdfTextGetFontWeight func(textpage unsafe.Pointer, index int) int
-	fpdfTextGetTextObject func(textpage unsafe.Pointer, index int) unsafe.Pointer
-	fpdfTextGetMatrix     func(textpage unsafe.Pointer, index int, matrix *fpdfMatrix) int
+	// fpdfTextGetLooseCharBox is optional (nil on a libpdfium that lacks
+	// FPDFText_GetLooseCharBox): its box spans the glyph's advance, from the
+	// origin to where the next glyph starts.
+	fpdfTextGetLooseCharBox func(textpage unsafe.Pointer, index int, rect *fpdfRectF) int
+	fpdfTextGetFontSize     func(textpage unsafe.Pointer, index int) float64
+	fpdfTextGetFontInfo     func(textpage unsafe.Pointer, index int, buffer unsafe.Pointer, buflen uintptr, flags *int) uintptr
+	fpdfTextGetFontWeight   func(textpage unsafe.Pointer, index int) int
+	fpdfTextGetTextObject   func(textpage unsafe.Pointer, index int) unsafe.Pointer
+	fpdfTextGetMatrix       func(textpage unsafe.Pointer, index int, matrix *fpdfMatrix) int
 
 	// Document metadata, outlines and page labels (fpdf_doc.h).
 	fpdfGetMetaText          func(doc unsafe.Pointer, tag string, buffer unsafe.Pointer, buflen uintptr) uintptr
@@ -141,6 +145,9 @@ func bind(libPath string) error {
 		purego.RegisterLibFunc(&fpdfTextGetUnicode, handle, "FPDFText_GetUnicode")
 		purego.RegisterLibFunc(&fpdfTextGetCharBox, handle, "FPDFText_GetCharBox")
 		purego.RegisterLibFunc(&fpdfTextGetCharOrigin, handle, "FPDFText_GetCharOrigin")
+		if _, err := purego.Dlsym(handle, "FPDFText_GetLooseCharBox"); err == nil {
+			purego.RegisterLibFunc(&fpdfTextGetLooseCharBox, handle, "FPDFText_GetLooseCharBox")
+		}
 		purego.RegisterLibFunc(&fpdfTextGetFontSize, handle, "FPDFText_GetFontSize")
 		purego.RegisterLibFunc(&fpdfTextGetFontInfo, handle, "FPDFText_GetFontInfo")
 		purego.RegisterLibFunc(&fpdfTextGetFontWeight, handle, "FPDFText_GetFontWeight")
@@ -326,6 +333,11 @@ func (d *Document) extractPageData(i int) (pageData, error) {
 		if boxOK {
 			w = charRight - charLeft
 		}
+		if originOK {
+			w = glyphAdvance(w, ox, charRight, boxOK, func(r *fpdfRectF) bool {
+				return fpdfTextGetLooseCharBox != nil && fpdfTextGetLooseCharBox(tp, index, r) != 0
+			})
+		}
 		if !originOK {
 			switch {
 			case havePrev:
@@ -406,6 +418,30 @@ func (d *Document) extractPageData(i int) (pageData, error) {
 	}
 	pd.Glyphs = glyphs
 	return pd, nil
+}
+
+// glyphAdvance is the width a glyph occupies from its origin, the quantity the
+// layout compares against the next glyph's origin. The ink box alone is wrong
+// for that: it starts after the left side bearing and stops short of the
+// advance, so a narrow glyph in tabular figures ("1", ",", ".") leaves a gap
+// as wide as a word space and numbers split ("15, 00", "1 8").
+//
+// PDFium's loose char box spans the advance (origin to next origin); it is
+// used when it starts at the origin (horizontal text). Otherwise the ink
+// extent measured from the origin is the best estimate. inkW is returned
+// unchanged when neither is usable.
+func glyphAdvance(inkW, ox, inkRight float64, boxOK bool, loose func(*fpdfRectF) bool) float64 {
+	var r fpdfRectF
+	if loose(&r) {
+		left, right := float64(r.Left), float64(r.Right)
+		if adv := right - left; adv > 0 && math.Abs(left-ox) < 0.5 {
+			return math.Max(adv, inkW)
+		}
+	}
+	if boxOK && inkRight-ox > inkW {
+		return inkRight - ox
+	}
+	return inkW
 }
 
 // effectiveFontSize is the rendered size of a glyph in page points: the
