@@ -1,6 +1,6 @@
-// Package folio rasterizes PDF pages to images by driving the PDFium C
-// library directly from Go via purego — no cgo, so it builds with
-// CGO_ENABLED=0 and cross-compiles cleanly.
+// Package folio rasterizes PDF pages to images and extracts a text-layer PDF
+// to Markdown by driving the PDFium C library directly from Go via purego — no
+// cgo, so it builds with CGO_ENABLED=0 and cross-compiles cleanly.
 //
 // It is a self-contained prototype designed to be embedded later as a library
 // or internal package. The public surface is intentionally small:
@@ -18,6 +18,52 @@
 // requested DPI (scale = DPI/72) with annotations, then converted to an RGBA
 // image.
 //
+// Markdown: ExtractMarkdown converts the text layer to headings, paragraphs,
+// bullet and numbered lists, GFM or HTML tables, optional images and physical
+// page markers:
+//
+//	result, err := doc.ExtractMarkdown(folio.MarkdownOptions{
+//	    Pages:  []int{11, 12, 13}, // 1-based; empty = all pages
+//	    Tables: folio.TableGFM,    // or TableHTML / TableAuto
+//	    Images: folio.ImagesOff,   // or ImagesEmbed / ImagesSidecar
+//	})
+//	if errors.Is(err, folio.ErrNoTextLayer) {
+//	    // scanned PDF — folio does not OCR
+//	}
+//	fmt.Print(result.Markdown)
+//	fmt.Println(result.PageLabels) // physical page -> printed /PageLabels value
+//
+// The extractor classifies the document first with TextSummary/PageTextInfo. A
+// PDF with no usable text layer is rejected with ErrNoTextLayer instead of
+// returning an empty document; OCR is a separate, explicit capability and is
+// not performed. Pages are marked with "<!-- Page N -->" (physical page
+// number) unless MarkdownOptions.NoPageMarkers is set.
+//
+// Headings use the PDF bookmark tree when available and fall back to
+// character-weighted font-size tiers. Ruled tables are rebuilt from the vector
+// paths' subpaths (border rectangles, stroked lines, cell fills); a form that
+// stacks boxes with different column layouts becomes several tables, and empty
+// rows and columns are pruned. Borderless tables are found from whitespace
+// gutters, with numbered headings and two-column prose rejected. Image extraction is opt-in: sidecar mode returns the PNG assets in
+// MarkdownResult.Images and writes relative links, while embed mode uses data
+// URIs. Printed page labels are metadata only; page markers stay physical.
+//
+// Layout limitations: a pathological navigation index/TOC can still split a
+// wrapped entry; GFM has no rowspan, so merged cells become empty cells unless
+// TableHTML (or TableAuto, for tables that need it) is selected; images are ignored unless requested and text inside
+// them is not OCRed; in-cell bullet lists are flattened under GFM and preserved
+// as lists under HTML; heading depth without an outline is inferred from font
+// size; a superscript raised far from its baseline can still be treated
+// separately. Page numbers are physical PDF pages, not printed page numbers.
+//
 // The PDFium shared library (libpdfium.{dylib,so,dll}) is loaded at runtime;
 // see Options.LibPath and findLibrary for how it is located.
+//
+// CLI:
+//
+//	folio [flags] <input.pdf> [more.pdf ...]    # rasterize (PNG/JPEG)
+//	folio md [flags] <input.pdf> [more.pdf ...] # extract text layer to Markdown
+//
+// "folio md" also accepts --tables=gfm|html|auto (--html-tables is the same as
+// --tables=html), --images=off|embed|sidecar and --image-dir DIR.
 package folio

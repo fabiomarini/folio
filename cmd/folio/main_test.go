@@ -3,6 +3,8 @@ package main
 import (
 	"reflect"
 	"testing"
+
+	"github.com/fabiomarini/folio"
 )
 
 func TestParsePages(t *testing.T) {
@@ -38,5 +40,37 @@ func TestParsePages(t *testing.T) {
 		if !reflect.DeepEqual(got, c.want) {
 			t.Errorf("parsePages(%q) = %v, want %v", c.spec, got, c.want)
 		}
+	}
+}
+
+func TestParseImageMode(t *testing.T) {
+	cases := map[string]folio.ImageMode{
+		"":        folio.ImagesOff,
+		"off":     folio.ImagesOff,
+		"embed":   folio.ImagesEmbed,
+		"sidecar": folio.ImagesSidecar,
+	}
+	for in, want := range cases {
+		got, err := parseImageMode(in)
+		if err != nil || got != want {
+			t.Errorf("parseImageMode(%q) = %v, %v; want %v", in, got, err, want)
+		}
+	}
+	if _, err := parseImageMode("bogus"); err == nil {
+		t.Fatal("expected an error for an unknown image mode")
+	}
+}
+
+func TestParseTableMode(t *testing.T) {
+	for in, want := range map[string]folio.TableMode{
+		"": folio.TableGFM, "gfm": folio.TableGFM, "HTML": folio.TableHTML, "auto": folio.TableAuto,
+	} {
+		got, err := parseTableMode(in)
+		if err != nil || got != want {
+			t.Errorf("parseTableMode(%q) = %v, %v; want %v", in, got, err, want)
+		}
+	}
+	if _, err := parseTableMode("csv"); err == nil {
+		t.Error("parseTableMode accepted an unknown mode")
 	}
 }

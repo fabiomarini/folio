@@ -1,12 +1,15 @@
 // Command folio rasterizes PDF documents to per-page PNG (or JPEG) images
-// using the folio library (PDFium via purego).
+// using the folio library (PDFium via purego), and extracts their text layer
+// as Markdown.
 //
 // Usage:
 //
 //	folio [flags] <input.pdf> [more.pdf ...]
+//	folio md [flags] <input.pdf> [more.pdf ...]
 //
 // Output layout (default): <output>/<stem>/page-NNN.png
 // With --flat:             <output>/<stem>-NNN.png
+// Markdown output:         <output>/<stem>.md
 package main
 
 import (
@@ -26,35 +29,184 @@ import (
 )
 
 func main() {
-	var (
-		output  = flag.String("o", ".", "output directory")
-		dpi     = flag.Float64("dpi", folio.DefaultDPI, "rasterization DPI")
-		format  = flag.String("format", "png", "output format: png or jpeg")
-		quality = flag.Int("quality", 90, "JPEG quality (1-100)")
-		lib     = flag.String("lib", "", "path to libpdfium (default: auto-detect)")
-		flat    = flag.Bool("flat", false, "flat naming <stem>-NNN.<ext> instead of <stem>/page-NNN.<ext>")
-		pages   = flag.String("pages", "", "page range (1-based), e.g. 1-5,8 (default: all)")
-		list    = flag.Bool("list", false, "print page count and exit")
-		detect  = flag.Bool("detect", false, "detect scanned vs digital pages (text layer) and exit")
-	)
-	flag.Parse()
+	if len(os.Args) > 1 && os.Args[1] == "md" {
+		os.Exit(runMarkdown(os.Args[2:]))
+	}
+	os.Exit(runRasterize(os.Args[1:]))
+}
 
-	if flag.NArg() == 0 {
+func runRasterize(args []string) int {
+	fs := flag.NewFlagSet("folio", flag.ExitOnError)
+	var (
+		output  = fs.String("o", ".", "output directory")
+		dpi     = fs.Float64("dpi", folio.DefaultDPI, "rasterization DPI")
+		format  = fs.String("format", "png", "output format: png or jpeg")
+		quality = fs.Int("quality", 90, "JPEG quality (1-100)")
+		lib     = fs.String("lib", "", "path to libpdfium (default: auto-detect)")
+		flat    = fs.Bool("flat", false, "flat naming <stem>-NNN.<ext> instead of <stem>/page-NNN.<ext>")
+		pages   = fs.String("pages", "", "page range (1-based), e.g. 1-5,8 (default: all)")
+		list    = fs.Bool("list", false, "print page count and exit")
+		detect  = fs.Bool("detect", false, "detect scanned vs digital pages (text layer) and exit")
+	)
+	fs.Parse(args)
+
+	if fs.NArg() == 0 {
 		fmt.Fprintln(os.Stderr, "usage: folio [flags] <input.pdf> [more.pdf ...]")
-		flag.PrintDefaults()
-		os.Exit(2)
+		fs.PrintDefaults()
+		return 2
 	}
 
 	r := folio.New(folio.Options{DPI: *dpi, LibPath: *lib})
 
 	status := 0
-	for _, in := range flag.Args() {
+	for _, in := range fs.Args() {
 		if err := process(r, in, *output, *format, *quality, *flat, *pages, *list, *detect); err != nil {
 			fmt.Fprintf(os.Stderr, "folio: %s: %v\n", in, err)
 			status = 1
 		}
 	}
-	os.Exit(status)
+	return status
+}
+
+// runMarkdown implements "folio md": extract the text layer of each input to
+// Markdown. It is a subcommand so the original rasterize invocation keeps its
+// flags unchanged.
+func runMarkdown(args []string) int {
+	fs := flag.NewFlagSet("folio md", flag.ExitOnError)
+	var (
+		output     = fs.String("o", ".", "output directory")
+		toStdout   = fs.Bool("stdout", false, "write Markdown to stdout instead of a file")
+		lib        = fs.String("lib", "", "path to libpdfium (default: auto-detect)")
+		pages      = fs.String("pages", "", "page range (1-based), e.g. 1-5,8 (default: all)")
+		noMarkers  = fs.Bool("no-page-markers", false, "omit <!-- Page N --> comments")
+		htmlTables = fs.Bool("html-tables", false, "render tables as HTML (preserves rowspan/colspan); same as --tables html")
+		tableMode  = fs.String("tables", "gfm", "table format: gfm, html, or auto (HTML only for tables with merged cells)")
+		imageMode  = fs.String("images", "off", "image mode: off, embed, or sidecar")
+		imageDir   = fs.String("image-dir", "", "sidecar image directory (default <OUT>/<stem>-images)")
+	)
+	fs.Parse(args)
+
+	if fs.NArg() == 0 {
+		fmt.Fprintln(os.Stderr, "usage: folio md [flags] <input.pdf> [more.pdf ...]")
+		fs.PrintDefaults()
+		return 2
+	}
+
+	r := folio.New(folio.Options{LibPath: *lib})
+	status := 0
+	for _, in := range fs.Args() {
+		if err := markdownFile(r, in, *output, *pages, *toStdout, *noMarkers, *htmlTables, *tableMode, *imageMode, *imageDir); err != nil {
+			fmt.Fprintf(os.Stderr, "folio: %s: %v\n", in, err)
+			status = 1
+		}
+	}
+	return status
+}
+
+func markdownFile(r *folio.Renderer, in, outDir, pagesSpec string, toStdout, noMarkers, htmlTables bool, tableMode, imageMode, imageDir string) error {
+	mode, err := parseImageMode(imageMode)
+	if err != nil {
+		return err
+	}
+	tables, err := parseTableMode(tableMode)
+	if err != nil {
+		return err
+	}
+	doc, err := r.OpenDocument(in)
+	if err != nil {
+		return err
+	}
+	defer doc.Close()
+
+	selected, err := parsePages(pagesSpec, doc.PageCount())
+	if err != nil {
+		return err
+	}
+	stem := strings.TrimSuffix(filepath.Base(in), filepath.Ext(in))
+	opts := folio.MarkdownOptions{
+		Pages:         selected,
+		NoPageMarkers: noMarkers,
+		Tables:        tables,
+		Images:        mode,
+	}
+	if htmlTables {
+		opts.Tables = folio.TableHTML
+	}
+	sidecarDir := ""
+	if mode == folio.ImagesSidecar {
+		sidecarDir = imageDir
+		if sidecarDir == "" {
+			sidecarDir = filepath.Join(outDir, stem+"-images")
+		}
+		link, err := filepath.Rel(outDir, sidecarDir)
+		if err != nil {
+			link = filepath.Base(sidecarDir)
+		}
+		opts.ImageDir = filepath.ToSlash(link)
+	}
+	result, err := doc.ExtractMarkdown(opts)
+	if err != nil {
+		return err
+	}
+	if mode == folio.ImagesSidecar {
+		if err := writeMarkdownImages(sidecarDir, result.Images); err != nil {
+			return err
+		}
+	}
+
+	if toStdout {
+		_, err := fmt.Print(result.Markdown)
+		return err
+	}
+	if err := os.MkdirAll(outDir, 0o755); err != nil {
+		return err
+	}
+	outPath := filepath.Join(outDir, stem+".md")
+	if err := os.WriteFile(outPath, []byte(result.Markdown), 0o644); err != nil {
+		return err
+	}
+	fmt.Printf("wrote %s\n", outPath)
+	return nil
+}
+
+func parseTableMode(s string) (folio.TableMode, error) {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "", "gfm":
+		return folio.TableGFM, nil
+	case "html":
+		return folio.TableHTML, nil
+	case "auto":
+		return folio.TableAuto, nil
+	}
+	return folio.TableGFM, fmt.Errorf("unknown table mode %q (want gfm, html or auto)", s)
+}
+
+func parseImageMode(s string) (folio.ImageMode, error) {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "", "off", "none":
+		return folio.ImagesOff, nil
+	case "embed":
+		return folio.ImagesEmbed, nil
+	case "sidecar":
+		return folio.ImagesSidecar, nil
+	default:
+		return folio.ImagesOff, fmt.Errorf("bad --images %q (use off, embed, or sidecar)", s)
+	}
+}
+
+func writeMarkdownImages(dir string, images []folio.MarkdownImage) error {
+	if len(images) == 0 {
+		return nil
+	}
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	for _, img := range images {
+		if err := os.WriteFile(filepath.Join(dir, img.Name), img.Data, 0o644); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func process(r *folio.Renderer, in, outDir, format string, quality int, flat bool, pagesSpec string, list bool, detect bool) error {

@@ -65,7 +65,8 @@ func New(opts Options) *Renderer {
 type Document struct {
 	r     *Renderer
 	doc   unsafe.Pointer
-	pages int // cached at open; FFI page count is stable and costly to re-fetch
+	path  string // original file path, for Markdown title/metadata
+	pages int    // cached at open; FFI page count is stable and costly to re-fetch
 }
 
 // OpenDocument opens the PDF at path for rendering. It loads the pdfium
@@ -87,7 +88,7 @@ func (r *Renderer) OpenDocument(path string) (*Document, error) {
 	if doc == nil {
 		return nil, fmt.Errorf("open %q: pdfium failed to load document (encrypted or corrupt?)", path)
 	}
-	return &Document{r: r, doc: doc, pages: fpdfGetPageCount(doc)}, nil
+	return &Document{r: r, doc: doc, path: path, pages: fpdfGetPageCount(doc)}, nil
 }
 
 // PageCount returns the number of pages in the document.
@@ -183,6 +184,9 @@ func pageSize(page unsafe.Pointer) (float64, float64, error) {
 	}
 	if fpdfPageMediaBox(page, &l, &b, &r, &t) != 0 && r > l && t > b {
 		return float64(r - l), float64(t - b), nil
+	}
+	if w, h := float64(fpdfGetPageWidthF(page)), float64(fpdfGetPageHeightF(page)); w > 0 && h > 0 {
+		return w, h, nil
 	}
 	return 0, 0, fmt.Errorf("determine page size: pdfium returned no box")
 }

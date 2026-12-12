@@ -14,6 +14,11 @@ folio/
 ├── pdfium.go           PDFium C bindings (purego) — all C-API detail lives here
 ├── bitmap.go           BGRA buffer -> image.NRGBA (pure Go, unit-tested)
 ├── renderer.go         public API: Options, Renderer, Document
+├── markdown.go         PDF text layer -> Markdown layout pipeline
+├── markdown_table.go   text-column table fallback
+├── table_grid.go       rectangle-grid table reconstruction (GFM/HTML)
+├── outline.go          bookmarks -> heading levels, index-page detection
+├── images.go           image filtering, encoding and Markdown links
 ├── *_test.go           unit + integration tests
 ├── scripts/            get-pdfium.sh — fetch the PDFium shared library
 └── cmd/folio/          thin CLI wrapper
@@ -72,7 +77,10 @@ Prefer to manage the library yourself? Any of these work:
 
 ```
 folio [flags] <input.pdf> [more.pdf ...]
+folio md [flags] <input.pdf> [more.pdf ...]
 ```
+
+### Rasterize (default)
 
 | flag | default | description |
 |------|---------|-------------|
@@ -84,6 +92,7 @@ folio [flags] <input.pdf> [more.pdf ...]
 | `--flat` | off | flat naming `<stem>-NNN.<ext>` |
 | `--pages` | all | 1-based range, e.g. `1-5,8` |
 | `--list` | off | print page count and exit |
+| `--detect` | off | classify scanned vs digital pages and exit |
 
 Output layout (default): `<output>/<stem>/page-NNN.png`. With `--flat`:
 `<output>/<stem>-NNN.png`.
@@ -95,6 +104,45 @@ folio --dpi 300 -o out document.pdf
 # First 3 pages, flat layout, JPEG
 folio --pages 1-3 --flat --format jpeg -o out document.pdf
 ```
+
+### Markdown (`folio md`)
+
+`folio md` extracts the PDF's **text layer** into Markdown: headings,
+paragraphs, bullet and numbered lists, GFM or HTML tables, running-header/footer
+removal, optional images, and a `<!-- Page N -->` marker before each physical
+page. Headings use the PDF outline when present and fall back to font-size
+tiers.
+
+| flag | default | description |
+|------|---------|-------------|
+| `-o` | `.` | output directory; writes `<DIR>/<stem>.md` |
+| `--stdout` | off | write Markdown to stdout instead of a file |
+| `--lib` | auto | explicit path to `libpdfium` |
+| `--pages` | all | 1-based range, e.g. `1-5,8` |
+| `--no-page-markers` | off | omit the `<!-- Page N -->` comments |
+| `--tables` | `gfm` | `gfm`, `html` (preserves rowspan/colspan), or `auto` (HTML only for tables whose merged cells carry text) |
+| `--html-tables` | off | same as `--tables html` |
+| `--images` | `off` | `off`, `embed` (data URI), or `sidecar` |
+| `--image-dir` | `<OUT>/<stem>-images` | sidecar image directory |
+
+```sh
+# Extract one guide next to the input file
+folio md -o out document.pdf
+
+# Inspect a page range on stdout
+folio md --pages 20-25 --stdout document.pdf
+
+# HTML tables and sidecar screenshots
+folio md --html-tables --images sidecar -o out document.pdf
+```
+
+When `--images sidecar` is used, the Markdown links to
+`<stem>-images/page-NNN-N.png` and the CLI writes those files next to the
+Markdown. `--images embed` puts a PNG data URI directly in the Markdown.
+
+A PDF with no usable text layer (a scan) fails with an explicit **“no text
+layer (OCR is not supported)”** error. folio never returns an empty document
+and never runs OCR.
 
 ## Library
 
@@ -154,7 +202,115 @@ The signal is the PDFium text layer (`FPDFText_CountChars`). A non-zero count
 means Chromium's text engine decoded real glyphs (including ToUnicode/CID/CJK
 fonts). `HasMeaningfulText` requires ≥ 10 chars so a page carrying only a
 watermark, page number, or stray glyph is not mistaken for a digital page;
-route those to VLM. This is detection only — folio does not extract the text.
+route those to VLM. Detection is separate from extraction: `ExtractMarkdown`
+reuses this classification and rejects a document with no usable text layer.
+
+### Extracting Markdown
+
+`Document.ExtractMarkdown` runs the text-layer layout pipeline and returns the
+Markdown plus page counts:
+
+```go
+doc, _ := r.OpenDocument("guide.pdf")
+defer doc.Close()
+
+result, err := doc.ExtractMarkdown(folio.MarkdownOptions{
+    // Pages: []int{1, 2, 10},  // 1-based physical pages; empty = all
+    NoPageMarkers: false,       // keep <!-- Page N -->
+    Tables:        folio.TableGFM,   // or TableHTML
+    Images:        folio.ImagesOff,  // or ImagesEmbed / ImagesSidecar
+    ImageDir:      "guide-images",   // link prefix for sidecar mode
+})
+if errors.Is(err, folio.ErrNoTextLayer) {
+    // scanned PDF: OCR is a separate, explicit step
+}
+fmt.Print(result.Markdown)
+fmt.Println("printed labels:", result.PageLabels)
+```
+
+`MarkdownResult` also exposes `PageLabels` (physical page → `/PageLabels`
+value) and `Images` (the PNG bytes, names and bounds for `ImagesSidecar` or
+`ImagesEmbed`). Page markers stay physical; printed page numbers are metadata
+only.
+
+The extractor uses PDFium's per-character API (`FPDFText_GetUnicode`,
+`GetCharOrigin`, `GetCharBox`, `GetFontSize`, `GetFontInfo`) and normalises
+PDF user-space coordinates so Y increases bottom-to-top. PDFium reports a
+glyph's ink box, not its advance width, so on a line with explicit spaces the
+distance to the next glyph is used as the advance; this keeps letter-spaced
+headings and fixed-pitch index codes from sprouting spaces between characters.
+
+What the layout stage does:
+
+1. Classify first (`TextSummary`); reject a scan with `ErrNoTextLayer`.
+2. Use the PDF bookmark tree for heading levels (up to H6) when available;
+   match titles to visible lines and fall back to character-weighted font-size
+   tiers for documents without a usable outline.
+3. Group glyphs into baseline lines, preserving PDF text-object boundaries for
+   overlapping/letter-spaced layouts; merge adjacent same-font runs.
+4. Drop running headers/footers in scaled top/bottom bands when they repeat
+   (digits normalised), are page numbers, match the document title, or are a
+   short `Chapter N`/`Appendix A` label — including their wrapped tail.
+5. Attach superscript/subscript runs to their surrounding line.
+6. Apply bold/italic from PDFium font names, flags and weight (weights
+   outside 100–1000, which some embedded CID fonts report, are ignored). Font
+   sizes are the rendered size: the nominal size scaled by the text matrix.
+7. Join wrapped paragraphs; keep a line-end hyphen before a lowercase
+   continuation (`pop-` + `up` → `pop-up`).
+8. Normalise bullets (including Symbol/Wingdings private-use bullets) and
+   numbered steps (`13.Set up` → `13. Set up`), indent list continuations,
+   and promote short bold numbered lines (`1 DEFINITIONS`, `2.1 Scope`) to
+   headings by numbering depth.
+9. Collapse TOC dot leaders to ` ... ` and drop U+FFFD replacement markers.
+10. Reconstruct ruled tables from vector paths. Every path is split into
+    subpaths, so 0.5pt filled border rectangles (Word, LibreOffice), stroked
+    lines and multi-rectangle paths all become ruling lines; white cell-padding
+    fills are ignored. Collinear border pieces are merged, line ends snapped
+    to the rule they meet, and text underlines dropped. Each grid row records
+    the column edges its own rules use; consecutive compatible rows form one
+    table, so a form that stacks boxes with different column layouts becomes
+    several tables with no phantom columns. A row without a rule at an edge is
+    still split there when its text sits on both sides; a missing rule
+    between two cells is a rowspan. Lines are placed in rows by their vertical
+    centre, so a caption above a table stays out of it. Rows and columns with
+    no text are pruned.
+11. Detect borderless tables from whitespace gutters: columns are the gaps
+    that run down every row (with a second pass that splits narrow columns
+    such as `Pos.`/`No.`), cells are filled run by run, rows start at the key
+    column, and the block ends at a line that bridges a gutter or at a ruled
+    box border. Numbered headings and two-column prose are rejected; a table
+    needs three rows with two filled cells (two inside a ruled box). Unruled
+    rows inside a ruled box take their columns from text alignment.
+12. Detect two-column index/TOC pages and two-column running text and render
+    their columns in reading order instead of treating them as one wide
+    table; side-by-side boxes in one ruled row are read box by box.
+13. Optionally render image objects to PNG, filter repeated logos/icons, and
+    insert sidecar links or data URIs.
+14. Emit `<!-- Page N -->` before each page's content.
+
+Known limitations:
+
+- **Navigation index/TOC.** The extractor now renders index pages column by
+  column, but a pathological index can still split a wrapped entry. The index
+  is navigation, not knowledge; skip it with `--pages` when extracting content.
+- **Merged cells / rowspan.** GFM has no rowspan; merged cells become empty
+  cells. Use `--tables html` to preserve rowspan/colspan in HTML, or
+  `--tables auto` to switch to HTML only for tables that need it. A rowspan is
+  inferred from a missing border, so a border painted over in white still
+  reads as two cells.
+- **Bold in obfuscated CID fonts** (`CIDFont+F1`) with no usable weight is not
+  detected; folio prefers missing emphasis to bolding every line.
+- **Images** are off by default. With `--images`, screenshots and diagrams are
+  preserved, but text inside them is not OCRed. Repeated logos are filtered.
+- **In-cell bullet lists** become inline content in GFM. `--html-tables`
+  preserves them as HTML lists inside the cell.
+- **Heading levels** use the outline up to H6; without an outline the font-size
+  fallback can only infer relative depth.
+- **Superscripts/subscripts** are attached by baseline proximity; a marker
+  raised far above its line can still be treated separately.
+- Page numbers are physical PDF pages; printed page numbers are exposed only in
+  `MarkdownResult.PageLabels`.
+- A scanned PDF is rejected with an explicit "no text layer" error.
 
 ### Concurrency
 
@@ -236,7 +392,13 @@ go test ./...
 - `renderer_test.go` — integration tests that build a minimal PDF in-memory,
   render it, and assert on size and pixel color. **Skipped** automatically if
   the pdfium library isn't found (set `PDFIUM_LIB` to enable).
-- `cmd/folio/main_test.go` — page-range parser tests.
+- `markdown_test.go` — synthetic-PDF golden tests for heading tiers, paragraph
+  joining/hyphenation, lists, a three-column table with a wrapped cell,
+  header/footer removal and page markers; plus the explicit no-text-layer
+  error. Also skipped when pdfium is unavailable.
+- `markdown_features_test.go` — synthetic PDFs with bookmarks, page labels,
+  rectangle-grid tables (GFM and HTML), and image objects (off/embed/sidecar).
+- `cmd/folio/main_test.go` — page-range parser and image-mode tests.
 
 ## Licensing
 
