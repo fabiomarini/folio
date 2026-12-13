@@ -19,3 +19,10 @@ go.work.sum
 .DS_Store
 .idea/
 .vscode/
+
+# Test data
+testdata/
+out/
+
+# Development
+plans/

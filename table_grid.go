@@ -71,7 +71,8 @@ func buildPageTables(pg *pdfPage, lines []pdfLine, body float64) []*builtTable {
 			continue
 		}
 		pruneEmpty(t)
-		if t.Cols >= 2 && t.Rows >= 2 && t.maxFilledPerRow() >= 2 {
+		if t.Cols >= 2 && t.Rows >= 2 && t.maxFilledPerRow() >= 2 &&
+			(t.headerText() > 0 || t.textRows() >= 2) {
 			out = append(out, t)
 		}
 	}
@@ -875,4 +876,34 @@ func (t *builtTable) maxFilledPerRow() int {
 		}
 	}
 	return best
+}
+
+// textRows counts rows that anchor at least one text cell. A figure's vector
+// cells carry a single line of caption text spread across many columns; that
+// is one row, not a table of data. A real table has a header and body rows.
+func (t *builtTable) textRows() int {
+	seen := make([]bool, t.Rows)
+	for _, c := range t.Cells {
+		if strings.TrimSpace(c.Text) != "" && c.Row < t.Rows {
+			seen[c.Row] = true
+		}
+	}
+	n := 0
+	for _, ok := range seen {
+		if ok {
+			n++
+		}
+	}
+	return n
+}
+
+// headerText counts the header's text cells.
+func (t *builtTable) headerText() int {
+	n := 0
+	for _, c := range t.Cells {
+		if c.Row < t.HeaderRows && strings.TrimSpace(c.Text) != "" {
+			n++
+		}
+	}
+	return n
 }

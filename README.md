@@ -80,11 +80,13 @@ folio [flags] <input.pdf> [more.pdf ...]
 folio md [flags] <input.pdf> [more.pdf ...]
 ```
 
+Run `folio --help` or `folio help md` for the full command tree and flags.
+
 ### Rasterize (default)
 
 | flag | default | description |
 |------|---------|-------------|
-| `-o` | `.` | output directory |
+| `-o`, `--output` | `.` | output directory |
 | `--dpi` | `150` | rasterization DPI (`scale = DPI/72`) |
 | `--format` | `png` | `png` or `jpeg` |
 | `--quality` | `90` | JPEG quality (1–100) |
@@ -115,7 +117,7 @@ tiers.
 
 | flag | default | description |
 |------|---------|-------------|
-| `-o` | `.` | output directory; writes `<DIR>/<stem>.md` |
+| `-o`, `--output` | `.` | output directory; writes `<DIR>/<stem>.md` |
 | `--stdout` | off | write Markdown to stdout instead of a file |
 | `--lib` | auto | explicit path to `libpdfium` |
 | `--pages` | all | 1-based range, e.g. `1-5,8` |

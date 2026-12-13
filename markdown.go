@@ -136,8 +136,11 @@ func (d *Document) ExtractMarkdown(opts MarkdownOptions) (MarkdownResult, error)
 	bookmarks := d.bookmarks()
 	title := d.documentTitle()
 	if title == "" {
+		// A cover-page bookmark usually carries the document title. A deeper
+		// bookmark is a section ("Introduction"), not the title: using it
+		// would make the outline skip that section's own heading.
 		for _, bm := range bookmarks {
-			if bm.Depth == 1 && bm.Title != "" {
+			if bm.Depth == 1 && bm.Title != "" && bm.Page == 1 {
 				title = bm.Title
 				break
 			}
@@ -163,14 +166,19 @@ func (d *Document) ExtractMarkdown(opts MarkdownOptions) (MarkdownResult, error)
 		}
 		lines := buildLines(pd.Glyphs, number)
 		attachSuperscripts(lines)
+		attachMathSymbols(lines)
 		page := pdfPage{
 			number: number, width: pd.Width, height: pd.Height,
 			lines: lines, rects: pd.Rects, hlines: pd.HLines, vlines: pd.VLines, images: pd.Images,
 		}
+		hadImages := len(page.images) > 0
 		if opts.Images != ImagesOff {
 			page.images = filterPageImages(page.images, imageCounts, total)
 		}
-		if len(lines) == 0 && len(page.images) == 0 {
+		// A page whose only objects are filtered-out images still has content
+		// on the physical page; keep it so its marker is written. A truly
+		// blank page is skipped.
+		if len(lines) == 0 && !hadImages {
 			continue
 		}
 		if len(lines) > 0 {
@@ -192,8 +200,14 @@ func (d *Document) ExtractMarkdown(opts MarkdownOptions) (MarkdownResult, error)
 
 	furniture := repeatedFurniture(pages)
 	body := bodyFontSize(pages, furniture)
+	// A heading-sized label repeated across the page furniture and figure
+	// labels share this shape (an imported figure's title); running headers
+	// are already in furniture.
+	for key := range repeatedLargeLines(pages, body) {
+		furniture[key] = true
+	}
 	markIndexPages(pages, bookmarks)
-	assignBookmarkHeadings(pages, bookmarks, title, furniture)
+	assignBookmarkHeadings(pages, bookmarks, title, furniture, body)
 	result.Markdown = renderPDF(pages, furniture, body, title, opts)
 	return result, nil
 }
@@ -336,7 +350,10 @@ func collapseDots(s string) string {
 // wrapping a 20pt chapter title in asterisks is noise. Consecutive runs with
 // the same emphasis share one marker pair ("**a b**", not "**a** **b**").
 func (l pdfLine) markdown(body float64) string {
-	runs := coalesceRuns(l.runs)
+	// Wrap math before coalescing: coalescing can merge a math run and the
+	// prose run that follows it into one run, losing the font boundary.
+	runs := wrapMathRuns(l.runs, l.size)
+	runs = coalesceRuns(runs)
 	type seg struct {
 		marker string
 		text   string
@@ -415,7 +432,7 @@ func buildLines(glyphs []pdfGlyph, page int) []pdfLine {
 
 	var lines []pdfLine
 	for _, g := range glyphs {
-		if g.text == "" {
+		if g.text == "" || g.rotated {
 			continue
 		}
 		best, bestDist := -1, 1.2
@@ -504,34 +521,130 @@ func appendGlyph(line *pdfLine, g pdfGlyph) {
 // bullet glyph stays behind as the marker for the next line; only the small
 // non-bullet runs move.
 func attachSuperscripts(lines []pdfLine) {
-	for i := 1; i < len(lines); i++ {
-		prev := &lines[i-1]
-		cur := &lines[i]
-		if prev.size <= 0 || math.Abs(prev.y-cur.y) > math.Max(1.5, prev.size*0.35) {
-			continue
-		}
-		var small, remain []pdfRun
-		hasLargeText := false
-		for _, r := range cur.runs {
-			if isBulletText(r.text) {
-				remain = append(remain, r)
+	// A superscript is raised above the line it belongs to, and may itself be
+	// stacked (R^{d_model×d_k} has two tiers). Repeat until no tier moves.
+	for pass := 0; pass < 3; pass++ {
+		changed := false
+		// Raised line: merge forward into the next full-size line.
+		for i := 0; i+1 < len(lines); i++ {
+			small := &lines[i]
+			if small.size <= 0 || len(small.runs) == 0 {
 				continue
 			}
-			if r.size <= prev.size*0.85 {
-				small = append(small, r)
-			} else {
-				remain = append(remain, r)
-				hasLargeText = true
+			j := i + 1
+			for j < len(lines) && (lines[j].size <= 0 || len(lines[j].runs) == 0) {
+				j++
 			}
+			if j >= len(lines) {
+				break
+			}
+			base := &lines[j]
+			if !raisedOver(base, small) {
+				continue
+			}
+			base.runs = append(base.runs, small.runs...)
+			sort.SliceStable(base.runs, func(a, b int) bool { return base.runs[a].x < base.runs[b].x })
+			base.size = lineSize(base.runs)
+			small.runs = nil
+			small.size = 0
+			changed = true
 		}
-		if len(small) == 0 || hasLargeText || !runsNear(prev, small) {
-			continue
+		// Lowered line: a small run just below a line is a subscript of it.
+		for i := 0; i < len(lines); i++ {
+			cur := &lines[i]
+			if cur.size <= 0 || len(cur.runs) == 0 {
+				continue
+			}
+			j := i - 1
+			for j >= 0 && (lines[j].size <= 0 || len(lines[j].runs) == 0) {
+				j--
+			}
+			if j < 0 {
+				continue
+			}
+			prev := &lines[j]
+			if math.Abs(prev.y-cur.y) > math.Max(1.5, prev.size*0.35) {
+				continue
+			}
+			var small, remain []pdfRun
+			hasLargeText := false
+			for _, r := range cur.runs {
+				if isBulletText(r.text) {
+					remain = append(remain, r)
+					continue
+				}
+				if r.size <= prev.size*0.85 {
+					small = append(small, r)
+				} else {
+					remain = append(remain, r)
+					hasLargeText = true
+				}
+			}
+			if len(small) == 0 || hasLargeText || !runsNear(prev, small) {
+				continue
+			}
+			if runsTextLen(small) > 12 {
+				// A whole heading line set slightly below a larger one is
+				// not a subscript.
+				continue
+			}
+			prev.runs = append(prev.runs, small...)
+			sort.SliceStable(prev.runs, func(a, b int) bool { return prev.runs[a].x < prev.runs[b].x })
+			cur.runs = remain
+			cur.size = lineSize(cur.runs)
+			changed = true
 		}
-		prev.runs = append(prev.runs, small...)
-		sort.SliceStable(prev.runs, func(a, b int) bool { return prev.runs[a].x < prev.runs[b].x })
-		cur.runs = remain
-		cur.size = lineSize(cur.runs)
+		if !changed {
+			break
+		}
 	}
+}
+
+// runsTextLen counts the non-space characters in a set of runs.
+func runsTextLen(runs []pdfRun) int {
+	n := 0
+	for _, r := range runs {
+		n += len([]rune(strings.Join(strings.Fields(r.text), "")))
+	}
+	return n
+}
+
+// raisedOver reports whether a small line sits just above base and belongs to
+// it: superscript-sized, close to its baseline, and horizontally within the
+// base's span.
+func raisedOver(base, small *pdfLine) bool {
+	if small.size <= 0 || base.size <= 0 || small.size > base.size*0.85 {
+		return false
+	}
+	if math.Abs(small.y-base.y) > math.Max(1.5, base.size*0.5) {
+		return false
+	}
+	return runsNearTol(base, small.runs, base.size*2)
+}
+
+// runsNearTol is runsNear with an extra margin: a superscript tier
+// (R^{d_model×d_k}) extends past the base glyph it annotates.
+func runsNearTol(line *pdfLine, runs []pdfRun, extra float64) bool {
+	if len(line.runs) == 0 {
+		return false
+	}
+	minX, maxX := math.MaxFloat64, -math.MaxFloat64
+	for _, r := range line.runs {
+		if r.x < minX {
+			minX = r.x
+		}
+		if r.x+r.w > maxX {
+			maxX = r.x + r.w
+		}
+	}
+	margin := math.Max(6, line.size*2.5) + extra
+	for _, r := range runs {
+		c := r.x + r.w/2
+		if c < minX-margin || c > maxX+margin {
+			return false
+		}
+	}
+	return true
 }
 
 func lineSize(runs []pdfRun) float64 {
@@ -576,9 +689,12 @@ func runsNear(line *pdfLine, runs []pdfRun) bool {
 func smoothAdvances(glyphs []pdfGlyph) {
 	// Advance widths come from the X-nearest glyph on the same baseline, so
 	// this view is sorted differently from the content-order line builder.
-	order := make([]int, len(glyphs))
-	for i := range order {
-		order[i] = i
+	order := make([]int, 0, len(glyphs))
+	for i := range glyphs {
+		if glyphs[i].rotated || glyphs[i].text == "" {
+			continue
+		}
+		order = append(order, i)
 	}
 	sort.SliceStable(order, func(i, j int) bool {
 		a, b := glyphs[order[i]], glyphs[order[j]]
@@ -662,6 +778,49 @@ func repeatedFurniture(pages []pdfPage) map[string]bool {
 	out := map[string]bool{}
 	for key, n := range counts {
 		if n >= threshold {
+			out[key] = true
+		}
+	}
+	return out
+}
+
+// repeatedLargeLines finds heading-sized text that repeats through the body:
+// a figure label imported with a landscape drawing, a section label repeated
+// on every page of a leaflet. Running headers are handled by
+// repeatedFurniture; this catches repeated labels that never reach the band.
+// A fixed-position repeated line (a document header set high on every page) is
+// left alone; only labels that move between pages are figure furniture.
+func repeatedLargeLines(pages []pdfPage, body float64) map[string]bool {
+	if body <= 0 {
+		return nil
+	}
+	type spot struct {
+		min, max float64
+		n        int
+	}
+	spots := map[string]*spot{}
+	for _, pg := range pages {
+		for _, line := range pg.lines {
+			if line.size < body*1.2 {
+				continue
+			}
+			key := furnitureKey(line.text())
+			if key == "" {
+				continue
+			}
+			s := spots[key]
+			if s == nil {
+				s = &spot{min: line.y, max: line.y}
+				spots[key] = s
+			}
+			s.min = math.Min(s.min, line.y)
+			s.max = math.Max(s.max, line.y)
+			s.n++
+		}
+	}
+	out := map[string]bool{}
+	for key, s := range spots {
+		if s.n >= 3 && s.max-s.min > body {
 			out[key] = true
 		}
 	}
@@ -801,7 +960,7 @@ func renderPDF(pages []pdfPage, furniture map[string]bool, body float64, title s
 		headerY := 0.0
 		for _, line := range pg.lines {
 			key := furnitureKey(line.text())
-			if furniture[key] {
+			if furniture[key] && (inBand(line, pg.height) || line.size >= body*1.2) {
 				dropped = append(dropped, line)
 				continue
 			}
@@ -824,12 +983,12 @@ func renderPDF(pages []pdfPage, furniture map[string]bool, body float64, title s
 			inHeader = false
 			lines = append(lines, line)
 		}
-		if len(lines) == 0 && len(pg.images) == 0 {
-			continue
-		}
 		if !opts.NoPageMarkers && pg.number != lastPage {
 			out.WriteString(fmt.Sprintf("<!-- Page %d -->\n\n", pg.number))
 			lastPage = pg.number
+		}
+		if len(lines) == 0 && len(pg.images) == 0 {
+			continue
 		}
 		// A divider page (an appendix or part opener) carries its title in the
 		// running-header block; when almost nothing else is on the page, that
@@ -879,6 +1038,9 @@ func renderLineBlock(out *strings.Builder, lines []pdfLine, tables []*builtTable
 	var list []string
 	lastY := 0.0
 	var lastLine pdfLine
+	// seenHeading suppresses a size-tier "heading" that precedes the first
+	// real heading of page 1: front matter in a heading-sized face.
+	seenHeading := pageNumber > 1
 
 	flushPara := func() {
 		if len(para) == 0 {
@@ -969,6 +1131,14 @@ func renderLineBlock(out *strings.Builder, lines []pdfLine, tables []*builtTable
 			}
 			continue
 		}
+		// A line set mostly in a TeX math face is a formula, not a paragraph.
+		if md, ok := displayMath(line, body); ok {
+			flush()
+			out.WriteString(md)
+			out.WriteString("\n\n")
+			lastY = 0
+			continue
+		}
 		// A bullet glyph is sometimes its own run at a larger size on a
 		// slightly higher baseline. It is a marker for the next line, not
 		// a heading.
@@ -986,14 +1156,22 @@ func renderLineBlock(out *strings.Builder, lines []pdfLine, tables []*builtTable
 			continue
 		}
 		level := line.heading
+		fromSize := false
 		if level == 0 {
 			level = levels[roundHalf(line.size)]
+			fromSize = level > 0
+		}
+		// Front matter set above the document title (a licence or attribution
+		// notice) shares the section-heading font size but is not a heading.
+		if fromSize && !seenHeading && level > 1 {
+			level = 0
 		}
 		if level == 0 {
 			level = numberedHeadingLevel(line, body)
 		}
 		if level > 0 {
 			flush()
+			seenHeading = true
 			text = line.text()
 			for i+1 < len(lines) && !consumed[i+1] && lines[i+1].text() != "" {
 				next := lines[i+1]

@@ -42,9 +42,12 @@ type pdfCell struct {
 	text string
 	x    float64
 	end  float64
+	runs []pdfRun
 }
 
-// cellsOf splits a line into cells at column-sized gaps.
+// cellsOf splits a line into cells at column-sized gaps. A single text object
+// can span several columns (a header set as one justified run), so a run is
+// first split at its internal word gaps.
 func cellsOf(line pdfLine) []pdfCell {
 	gap := columnGapFor(line.size)
 	var cells []pdfCell
@@ -54,30 +57,32 @@ func cellsOf(line pdfLine) []pdfCell {
 			return
 		}
 		last := cur[len(cur)-1]
-		cells = append(cells, pdfCell{text: runsText(cur), x: cur[0].x, end: last.x + last.w})
+		cells = append(cells, pdfCell{text: runsText(cur), x: cur[0].x, end: last.x + last.w, runs: cur})
 		cur = nil
 	}
 	for _, run := range line.runs {
-		if strings.TrimSpace(run.text) == "" {
-			// A space glyph is a word separator, not a cell: keep it with the
-			// text it follows.
-			if len(cur) > 0 {
-				cur = append(cur, run)
+		for _, sub := range splitRunGaps(run, gap) {
+			if strings.TrimSpace(sub.text) == "" {
+				// A space glyph is a word separator, not a cell: keep it with
+				// the text it follows.
+				if len(cur) > 0 {
+					cur = append(cur, sub)
+				}
+				continue
 			}
-			continue
-		}
-		if len(cur) > 0 {
-			end := 0.0
-			for _, r := range cur {
-				if strings.TrimSpace(r.text) != "" {
-					end = math.Max(end, r.x+r.w)
+			if len(cur) > 0 {
+				end := 0.0
+				for _, r := range cur {
+					if strings.TrimSpace(r.text) != "" {
+						end = math.Max(end, r.x+r.w)
+					}
+				}
+				if sub.x-end > gap {
+					flush()
 				}
 			}
-			if run.x-end > gap {
-				flush()
-			}
+			cur = append(cur, sub)
 		}
-		cur = append(cur, run)
 	}
 	flush()
 	// Drop trailing whitespace-only width from the cell ends.
@@ -85,6 +90,71 @@ func cellsOf(line pdfLine) []pdfCell {
 		cells[i].text = strings.TrimSpace(cells[i].text)
 	}
 	return cells
+}
+
+// splitRunGaps cuts a run where a word gap is wide enough to be a column
+// gutter. Glyph positions survive coalescing, so a run that holds a whole
+// table header can still be split into its columns.
+func splitRunGaps(run pdfRun, gap float64) []pdfRun {
+	if len(run.glyphs) < 2 {
+		return []pdfRun{run}
+	}
+	var out []pdfRun
+	cur := pdfRun{font: run.font, size: run.size, bold: run.bold, italic: run.italic, obj: run.obj}
+	flush := func() {
+		for len(cur.glyphs) > 0 && strings.TrimSpace(cur.glyphs[len(cur.glyphs)-1].text) == "" {
+			cur.glyphs = cur.glyphs[:len(cur.glyphs)-1]
+		}
+		if len(cur.glyphs) == 0 {
+			return
+		}
+		cur.x = cur.glyphs[0].x
+		last := cur.glyphs[len(cur.glyphs)-1]
+		cur.w = last.x + last.w - cur.x
+		cur.text = glyphsText(cur.glyphs)
+		out = append(out, cur)
+		cur = pdfRun{font: run.font, size: run.size, bold: run.bold, italic: run.italic, obj: run.obj}
+	}
+	for _, g := range run.glyphs {
+		if strings.TrimSpace(g.text) != "" && len(cur.glyphs) > 0 {
+			var prev *pdfGlyph
+			for k := len(cur.glyphs) - 1; k >= 0; k-- {
+				if strings.TrimSpace(cur.glyphs[k].text) != "" {
+					prev = &cur.glyphs[k]
+					break
+				}
+			}
+			if prev != nil && g.x-(prev.x+prev.ink) > gap {
+				flush()
+			}
+		}
+		cur.glyphs = append(cur.glyphs, g)
+	}
+	flush()
+	if len(out) == 1 {
+		return []pdfRun{run}
+	}
+	return out
+}
+
+// glyphsText joins a glyph sequence, inserting the spaces the layout omitted.
+func glyphsText(glyphs []pdfGlyph) string {
+	var b strings.Builder
+	for i, g := range glyphs {
+		if i > 0 {
+			prev := glyphs[i-1]
+			ink := prev.ink
+			if ink <= 0 {
+				ink = prev.w
+			}
+			if ink > 0 && g.x-(prev.x+ink) > wordGap &&
+				!strings.HasSuffix(b.String(), " ") && !strings.HasPrefix(g.text, " ") {
+				b.WriteString(" ")
+			}
+		}
+		b.WriteString(g.text)
+	}
+	return strings.Join(strings.Fields(b.String()), " ")
 }
 
 func nonEmpty(cells []string) int {
@@ -95,6 +165,18 @@ func nonEmpty(cells []string) int {
 		}
 	}
 	return n
+}
+
+// shortCells reports whether every filled cell is a short label. A header
+// continuation ("Operations") is a label; a body row whose only cell is a long
+// description is not.
+func shortCells(cells []string, limit int) bool {
+	for _, c := range cells {
+		if len([]rune(c)) > limit {
+			return false
+		}
+	}
+	return true
 }
 
 // sectionNumber matches a numbered heading's number: "1", "2.1", "(3)", "4.".
@@ -206,6 +288,15 @@ func tableAt(lines []pdfLine, start int, body float64, mode TableMode, barriers 
 		} else {
 			merged, ok := alignChunks(cols, chunks)
 			if !ok {
+				// A long value can overhang its column into the next one
+				// (a right-aligned number, a superscript). Once the table is
+				// established, keep the row instead of ending the table;
+				// column assignment is by cell centre anyway.
+				if len(collected) >= 4 {
+					merged, ok = alignChunksLoose(cols, chunks)
+				}
+			}
+			if !ok {
 				break
 			}
 			cols = merged
@@ -230,11 +321,32 @@ func tableAt(lines []pdfLine, start int, body float64, mode TableMode, barriers 
 	anchor := anchorColumn(assigned)
 	pitch := typicalPitch(collected)
 
+	// A header can wrap onto a second line under one of its columns
+	// ("Sequential" / "Operations"). Merge such a line into the header row
+	// instead of starting the body with it.
+	headerRows := 1
+	for headerRows < len(assigned) {
+		cells := assigned[headerRows]
+		if nonEmpty(cells) == 0 {
+			headerRows++
+			continue
+		}
+		if cells[anchor] != "" || nonEmpty(cells) > 2 || headerRows > 2 || !shortCells(cells, 24) {
+			break
+		}
+		for i, v := range cells {
+			if v != "" {
+				assigned[0][i] = joinCell(assigned[0][i], v)
+			}
+		}
+		headerRows++
+	}
+
 	rows := [][]string{assigned[0]}
 	cur := make([]string, len(cols))
 	curHas := false
-	lastY := collected[0].line.y
-	for k := 1; k < len(collected); k++ {
+	lastY := collected[headerRows-1].line.y
+	for k := headerRows; k < len(collected); k++ {
 		cells := assigned[k]
 		filled := nonEmpty(cells)
 		if filled == 0 {
@@ -391,38 +503,51 @@ func refineColumns(lines []textTableLine, cols []interval) []interval {
 	return out
 }
 
-// assignRuns places each run of the line in the column containing its centre
-// (or the nearest column) and joins each column's runs.
+// assignRuns places each visual cell in a column. A cell is kept whole unless
+// it holds two labels separated by a real gutter (Pos. | No.), in which case
+// its runs are assigned one by one. Keeping a value whole stops an overhanging
+// number ("3.3 · 1018") from being cut in two and spilled into the next column.
 func assignRuns(tl textTableLine, cols []interval) []string {
-	buckets := make([][]pdfRun, len(cols))
-	last := -1
-	for _, r := range tl.line.runs {
-		if strings.TrimSpace(r.text) == "" {
-			if last >= 0 {
-				buckets[last] = append(buckets[last], r)
-			}
-			continue
-		}
-		m := runMid(r)
+	out := make([]string, len(cols))
+	colFor := func(x float64) int {
 		best, bestDist := 0, math.MaxFloat64
 		for i, c := range cols {
 			d := 0.0
 			switch {
-			case m < c.a:
-				d = c.a - m
-			case m > c.b:
-				d = m - c.b
+			case x < c.a:
+				d = c.a - x
+			case x > c.b:
+				d = x - c.b
 			}
 			if d < bestDist {
 				best, bestDist = i, d
 			}
 		}
-		buckets[best] = append(buckets[best], r)
-		last = best
+		return best
 	}
-	out := make([]string, len(cols))
-	for i, rs := range buckets {
-		out[i] = strings.TrimSpace(runsText(rs))
+	for _, cell := range tl.cells {
+		split := false
+		if len(cell.runs) > 1 {
+			limit := math.Max(4.5, tl.line.size*0.55)
+			for i := 1; i < len(cell.runs); i++ {
+				prev := cell.runs[i-1]
+				if cell.runs[i].x-(prev.x+prev.w) > limit {
+					split = true
+					break
+				}
+			}
+		}
+		if !split {
+			out[colFor(cell.x)] = joinCell(out[colFor(cell.x)], cell.text)
+			continue
+		}
+		for _, r := range cell.runs {
+			if strings.TrimSpace(r.text) == "" {
+				continue
+			}
+			c := colFor(runMid(r))
+			out[c] = joinCell(out[c], r.text)
+		}
 	}
 	return out
 }

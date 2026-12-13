@@ -48,7 +48,12 @@
 // MarkdownResult.Images and writes relative links, while embed mode uses data
 // URIs. Printed page labels are metadata only; page markers stay physical.
 //
-// Layout limitations: a pathological navigation index/TOC can still split a
+// TeX math (Computer Modern faces) is emitted as $...$ or $$...$$ with
+// scripts recovered from the baseline offsets. Stacked fractions and radicals
+// whose bar or vinculum is only in the vector layer remain separate blocks.
+//
+// Layout limitations: rotated text (a margin stamp, a rotated figure's
+// labels) is ignored; a pathological navigation index/TOC can still split a
 // wrapped entry; GFM has no rowspan, so merged cells become empty cells unless
 // TableHTML (or TableAuto, for tables that need it) is selected; images are ignored unless requested and text inside
 // them is not OCRed; in-cell bullet lists are flattened under GFM and preserved

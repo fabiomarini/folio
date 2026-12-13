@@ -506,6 +506,39 @@ func plainBandTables(left, right float64, yEdges []float64, rowLines [][]pdfLine
 	return out
 }
 
+// alignChunksLoose accepts a row whose chunk overhangs a column into its
+// neighbour, as long as every chunk touches an established column. It never
+// moves a column edge, so the table keeps the gutters it has: the oversized
+// cell is assigned by its centre.
+func alignChunksLoose(cols, chunks []interval) ([]interval, bool) {
+	out := append([]interval(nil), cols...)
+	for _, ch := range chunks {
+		hit := false
+		for _, c := range out {
+			if ch.a < c.b && ch.b > c.a {
+				hit = true
+				break
+			}
+		}
+		if hit {
+			continue
+		}
+		placed := false
+		for i := 1; i < len(out); i++ {
+			if ch.a >= out[i-1].b && ch.b <= out[i].a {
+				out = append(out, ch)
+				placed = true
+				break
+			}
+		}
+		if !placed {
+			return nil, false
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].a < out[j].a })
+	return out, true
+}
+
 // alignChunks adds a row's chunks to the column intervals. It fails when a
 // chunk spans two columns: the row does not share the table's gutters.
 func alignChunks(cols, chunks []interval) ([]interval, bool) {

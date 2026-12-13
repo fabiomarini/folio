@@ -199,9 +199,14 @@ type pdfGlyph struct {
 	size   float64
 	x, y   float64 // x is the glyph origin; y is the baseline
 	w      float64 // advance (char-box width)
+	ink    float64 // ink-box width, before advances were smoothed
 	bold   bool
 	italic bool
-	obj    unsafe.Pointer // PDFium text object, to preserve run boundaries
+	// rotated marks text whose direction is not horizontal: a rotated stamp
+	// in the margin, a landscape figure's labels. Its glyphs share neither a
+	// baseline nor a reading order with the page, so the layout ignores them.
+	rotated bool
+	obj     unsafe.Pointer // PDFium text object, to preserve run boundaries
 }
 
 // pdfRect is a rectangle in folio's normalised page coordinates: X grows
@@ -303,6 +308,7 @@ func (d *Document) extractPageData(i int) (pageData, error) {
 		name         string
 		bold, italic bool
 		size         float64
+		horizontal   bool
 	}
 	cache := make(map[unsafe.Pointer]fontInfo)
 	var buf [256]byte
@@ -333,6 +339,7 @@ func (d *Document) extractPageData(i int) (pageData, error) {
 		if boxOK {
 			w = charRight - charLeft
 		}
+		ink := w
 		if originOK {
 			w = glyphAdvance(w, ox, charRight, boxOK, func(r *fpdfRectF) bool {
 				return fpdfTextGetLooseCharBox != nil && fpdfTextGetLooseCharBox(tp, index, r) != 0
@@ -353,11 +360,11 @@ func (d *Document) extractPageData(i int) (pageData, error) {
 		obj := fpdfTextGetTextObject(tp, index)
 		font := ""
 		size := 0.0
-		bold, italic := false, false
+		bold, italic, horizontal := false, false, true
 		if space && havePrev {
 			// Generated spaces have no text object of their own; inherit the
 			// preceding run's style so they merge instead of forming a line.
-			font, size, bold, italic = prev.font, prev.size, prev.bold, prev.italic
+			font, size, bold, italic, horizontal = prev.font, prev.size, prev.bold, prev.italic, !prev.rotated
 			if obj == nil {
 				obj = prev.obj
 			}
@@ -381,14 +388,21 @@ func (d *Document) extractPageData(i int) (pageData, error) {
 					name = string(buf[:end])
 				}
 				lower := strings.ToLower(name)
+				var matrix fpdfMatrix
+				matOK := fpdfTextGetMatrix(tp, index, &matrix) != 0
 				size := effectiveFontSize(fpdfTextGetFontSize(tp, index), func(m *fpdfMatrix) bool {
-					return fpdfTextGetMatrix(tp, index, m) != 0
+					if !matOK {
+						return false
+					}
+					*m = matrix
+					return true
 				})
 				fi = fontInfo{
-					name:   name,
-					size:   size,
-					bold:   strings.Contains(lower, "bold") || strings.Contains(lower, "black") || strings.Contains(lower, "heavy") || flags&0x40000 != 0,
-					italic: strings.Contains(lower, "italic") || strings.Contains(lower, "oblique") || flags&0x40 != 0,
+					name:       name,
+					size:       size,
+					bold:       strings.Contains(lower, "bold") || strings.Contains(lower, "black") || strings.Contains(lower, "heavy") || flags&0x40000 != 0,
+					italic:     strings.Contains(lower, "italic") || strings.Contains(lower, "oblique") || flags&0x40 != 0,
+					horizontal: !matOK || horizontalText(matrix),
 				}
 				if boldWeight(fpdfTextGetFontWeight(tp, index)) {
 					fi.bold = true
@@ -397,7 +411,7 @@ func (d *Document) extractPageData(i int) (pageData, error) {
 					cache[obj] = fi
 				}
 			}
-			font, size, bold, italic = fi.name, fi.size, fi.bold, fi.italic
+			font, size, bold, italic, horizontal = fi.name, fi.size, fi.bold, fi.italic, fi.horizontal
 		}
 		if size <= 0 {
 			// A generated space with no previous glyph can arrive before the
@@ -410,8 +424,8 @@ func (d *Document) extractPageData(i int) (pageData, error) {
 
 		g := pdfGlyph{
 			text: text, font: font, size: size,
-			x: ox - left, y: oy - bottom, w: w,
-			bold: bold, italic: italic, obj: obj,
+			x: ox - left, y: oy - bottom, w: w, ink: ink,
+			bold: bold, italic: italic, rotated: !horizontal, obj: obj,
 		}
 		glyphs = append(glyphs, g)
 		prev, havePrev = g, true
@@ -442,6 +456,19 @@ func glyphAdvance(inkW, ox, inkRight float64, boxOK bool, loose func(*fpdfRectF)
 		return inkRight - ox
 	}
 	return inkW
+}
+
+// horizontalText reports whether a text matrix keeps the glyph's baseline
+// horizontal. The text-space x axis maps to (A,B); a rotated stamp or a
+// landscape figure's labels point it mostly up or down.
+func horizontalText(m fpdfMatrix) bool {
+	h := math.Hypot(float64(m.A), float64(m.B))
+	if h < 0.01 {
+		// Some fonts report only the vertical scale; a glyph with no
+		// horizontal component is a dot or a broken matrix, not rotated text.
+		return true
+	}
+	return math.Abs(float64(m.B)) <= h*0.12
 }
 
 // effectiveFontSize is the rendered size of a glyph in page points: the

@@ -1,11 +1,88 @@
 package main
 
 import (
+	"bytes"
 	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/fabiomarini/folio"
 )
+
+func TestCommandTree(t *testing.T) {
+	root := newRootCmd()
+	if root.Name() != "folio" {
+		t.Fatalf("root command name = %q, want folio", root.Name())
+	}
+
+	md, _, err := root.Find([]string{"md"})
+	if err != nil {
+		t.Fatalf("find md: %v", err)
+	}
+	if md == root {
+		t.Fatal("md is not registered as a subcommand")
+	}
+
+	wantRootFlags := []string{"output", "dpi", "format", "quality", "flat", "pages", "list", "detect"}
+	for _, name := range wantRootFlags {
+		if root.Flags().Lookup(name) == nil {
+			t.Errorf("root command is missing --%s", name)
+		}
+	}
+	if root.PersistentFlags().Lookup("lib") == nil {
+		t.Error("root command is missing persistent --lib")
+	}
+
+	wantMDFlags := []string{"output", "stdout", "pages", "no-page-markers", "tables", "html-tables", "images", "image-dir"}
+	for _, name := range wantMDFlags {
+		if md.Flags().Lookup(name) == nil {
+			t.Errorf("md command is missing --%s", name)
+		}
+	}
+}
+
+func TestRootHelpListsCommands(t *testing.T) {
+	root := newRootCmd()
+	var out bytes.Buffer
+	root.SetOut(&out)
+	root.SetErr(&out)
+	root.SetArgs([]string{"--help"})
+	if err := root.Execute(); err != nil {
+		t.Fatalf("execute --help: %v", err)
+	}
+	help := out.String()
+	for _, want := range []string{"Available Commands:", "md", "--pages", "--output", "--dpi"} {
+		if !strings.Contains(help, want) {
+			t.Errorf("root help missing %q:\n%s", want, help)
+		}
+	}
+}
+
+func TestMarkdownHelp(t *testing.T) {
+	root := newRootCmd()
+	var out bytes.Buffer
+	root.SetOut(&out)
+	root.SetErr(&out)
+	root.SetArgs([]string{"md", "--help"})
+	if err := root.Execute(); err != nil {
+		t.Fatalf("execute md --help: %v", err)
+	}
+	help := out.String()
+	for _, want := range []string{"--tables", "--images", "--no-page-markers", "--lib"} {
+		if !strings.Contains(help, want) {
+			t.Errorf("md help missing %q:\n%s", want, help)
+		}
+	}
+}
+
+func TestRunExitCodes(t *testing.T) {
+	if got := run([]string{"--bogus"}); got != 2 {
+		t.Errorf("run(--bogus) = %d, want 2", got)
+	}
+	if got := run(nil); got != 2 {
+		t.Errorf("run(nil) = %d, want 2", got)
+	}
+}
 
 func TestParsePages(t *testing.T) {
 	cases := []struct {
