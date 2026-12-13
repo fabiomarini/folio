@@ -77,6 +77,7 @@ inspect a document without rendering it.`,
 	flags.BoolVar(&opts.detect, "detect", false, "detect scanned vs digital pages (text layer) and exit")
 
 	cmd.AddCommand(newMarkdownCmd(&lib))
+	cmd.AddCommand(newEPUBCmd(&lib))
 	return cmd
 }
 

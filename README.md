@@ -1,8 +1,9 @@
 # folio
 
-Rasterize PDF pages to PNG/JPEG images from pure Go, by driving the **PDFium**
-C library directly through [purego](https://github.com/ebitengine/purego) —
-**no cgo**. It builds with `CGO_ENABLED=0` and cross-compiles cleanly.
+Rasterize PDF pages to PNG/JPEG images, extract the text layer as Markdown, or
+build a reflowable EPUB 3 book from pure Go, by driving the **PDFium** C library
+directly through [purego](https://github.com/ebitengine/purego) — **no cgo**.
+It builds with `CGO_ENABLED=0` and cross-compiles cleanly.
 
 This is a self-contained library with a small, stable public API, designed to
 be embedded as a package in larger Go projects or used standalone via the CLI.
@@ -19,6 +20,9 @@ folio/
 ├── table_grid.go       rectangle-grid table reconstruction (GFM/HTML)
 ├── outline.go          bookmarks -> heading levels, index-page detection
 ├── images.go           image filtering, encoding and Markdown links
+├── epub.go             EPUB 3 packaging, metadata, navigation and cover
+├── epub_markdown.go    Markdown subset -> XHTML chapters
+├── epub_math.go        LaTeX subset -> reader-friendly XHTML math
 ├── *_test.go           unit + integration tests
 ├── scripts/            get-pdfium.sh — fetch the PDFium shared library
 └── cmd/folio/          thin CLI wrapper
@@ -78,9 +82,11 @@ Prefer to manage the library yourself? Any of these work:
 ```
 folio [flags] <input.pdf> [more.pdf ...]
 folio md [flags] <input.pdf> [more.pdf ...]
+folio epub [flags] <input.pdf> [more.pdf ...]
 ```
 
-Run `folio --help` or `folio help md` for the full command tree and flags.
+Run `folio --help`, `folio help md` or `folio help epub` for the full command
+tree and flags.
 
 ### Rasterize (default)
 
@@ -145,6 +151,53 @@ Markdown. `--images embed` puts a PNG data URI directly in the Markdown.
 A PDF with no usable text layer (a scan) fails with an explicit **“no text
 layer (OCR is not supported)”** error. folio never returns an empty document
 and never runs OCR.
+
+### EPUB (`folio epub`)
+
+`folio epub` turns the same text reconstruction into a reflowable **EPUB 3**
+book and packages the PDF's embedded images inside it — ready for an e-ink
+tablet or any EPUB reader. Tables, lists, emphasis and page-break markers are
+carried over; images use the same extraction and repeated-logo filtering as
+`--images`. TeX math is rendered as ordinary XHTML (italic variables,
+superscripts/subscripts, Unicode operators and upright function names) rather
+than shown as raw LaTeX, so it displays on readers without MathML support.
+
+| flag | default | description |
+|------|---------|-------------|
+| `-o`, `--output` | `.` | output directory; writes `<DIR>/<stem>.epub` |
+| `--lib` | auto | explicit path to `libpdfium` |
+| `--pages` | all | 1-based range, e.g. `1-5,8` |
+| `--tables` | `gfm` | `gfm`, `html` (preserves rowspan/colspan), or `auto` |
+| `--html-tables` | off | same as `--tables html` |
+| `--title` | PDF metadata | EPUB title |
+| `--author` | PDF metadata | EPUB author |
+| `--language` | `en` | EPUB language tag |
+| `--chapter-level` | `1` | deepest heading level that starts a new XHTML file |
+| `--cover-page` | `1` | 1-based PDF page used as the cover; `0` disables the cover |
+| `--no-images` | off | omit embedded images |
+
+By default the **first page of the PDF** is rendered as the cover, so the book
+has a thumbnail in the reader's library. `--cover-page N` picks a different
+1-based page, and `--cover-page 0` omits the cover.
+
+```sh
+# One book next to the input file (page 1 is the cover)
+folio epub -o out document.pdf
+
+# Chapter per H2, with page 3 as the cover
+folio epub --chapter-level 2 --cover-page 3 -o out document.pdf
+
+# A page range with HTML tables and no cover
+folio epub --pages 20-45 --html-tables --cover-page 0 -o out document.pdf
+```
+
+The archive contains an `mimetype` entry first (stored, as OCF requires), an
+EPUB 3 `nav.xhtml` plus a `toc.ncx` fallback, one XHTML document per chapter,
+the stylesheet, and `images/page-NNN-N.png`. CSS makes images responsive and
+tables print cleanly in grayscale; `<!-- Page N -->` markers become invisible
+`epub:type="pagebreak"` anchors so a citation still points at the PDF page.
+Output validates against EPUB 3.3 with `epubcheck` (zero errors and warnings)
+on the sample documents.
 
 ## Library
 
@@ -230,10 +283,39 @@ fmt.Print(result.Markdown)
 fmt.Println("printed labels:", result.PageLabels)
 ```
 
-`MarkdownResult` also exposes `PageLabels` (physical page → `/PageLabels`
-value) and `Images` (the PNG bytes, names and bounds for `ImagesSidecar` or
-`ImagesEmbed`). Page markers stay physical; printed page numbers are metadata
-only.
+`MarkdownResult` also exposes `Title`, `PageLabels` (physical page →
+`/PageLabels` value) and `Images` (the PNG bytes, names and bounds for
+`ImagesSidecar` or `ImagesEmbed`). Page markers stay physical; printed page
+numbers are metadata only.
+
+### Extracting EPUB
+
+`Document.ExtractEPUB` runs the same pipeline and returns a complete EPUB 3
+archive in memory:
+
+```go
+book, err := doc.ExtractEPUB(folio.EPUBOptions{
+    // Pages:        []int{11, 12, 13}, // 1-based; empty = all pages
+    Tables:       folio.TableHTML,   // or TableGFM / TableAuto
+    ChapterLevel: 2,                 // split chapters on H1/H2; 0 = 1
+    Cover:        true,              // add a cover image
+    CoverPage:    1,                 // 1-based PDF page; 0 defaults to 1
+})
+if errors.Is(err, folio.ErrNoTextLayer) {
+    // scanned PDF: OCR is a separate, explicit step
+}
+if err := os.WriteFile("book.epub", book.Data, 0o644); err != nil {
+    // ...
+}
+fmt.Println(book.Title, book.Chapters, len(book.Images))
+```
+
+Images are always included (set `NoImages: true` for a text-only book). The
+`EPUBResult` also carries `Title`, `Author`, `Language`, `Pages`, `TextPages`,
+`Chapters` and the packaged `Images`. `EPUBOptions` can override metadata with
+`Title`, `Author` and `Language`, and `CSS` is appended to the built-in
+e-ink-friendly stylesheet. The identifier is derived from the content, so
+regenerating the same PDF yields the same `dc:identifier`.
 
 The extractor uses PDFium's per-character API (`FPDFText_GetUnicode`,
 `GetCharOrigin`, `GetCharBox`, `GetFontSize`, `GetFontInfo`) and normalises
@@ -313,6 +395,9 @@ Known limitations:
 - Page numbers are physical PDF pages; printed page numbers are exposed only in
   `MarkdownResult.PageLabels`.
 - A scanned PDF is rejected with an explicit "no text layer" error.
+- EPUB inherits the layout limitations above. It packages the PDF's embedded
+  raster images; a diagram drawn entirely as vector paths is not rasterized
+  into a figure.
 
 ### Concurrency
 
@@ -400,7 +485,11 @@ go test ./...
   error. Also skipped when pdfium is unavailable.
 - `markdown_features_test.go` — synthetic PDFs with bookmarks, page labels,
   rectangle-grid tables (GFM and HTML), and image objects (off/embed/sidecar).
-- `cmd/folio/main_test.go` — page-range parser and image-mode tests.
+- `epub_test.go` — Markdown→XHTML conversion (escaping, lists, tables, math,
+  images, chapter/nav splitting) and an end-to-end EPUB that checks the OCF
+  mimetype, package document, chapters, well-formed XHTML and packaged PNGs;
+  also skipped when pdfium is unavailable.
+- `cmd/folio/main_test.go` — command tree, page-range parser and mode tests.
 
 ## Licensing
 

@@ -1,15 +1,17 @@
 // Command folio rasterizes PDF documents to per-page PNG (or JPEG) images
-// using the folio library (PDFium via purego), and extracts their text layer
-// as Markdown.
+// using the folio library (PDFium via purego), extracts their text layer as
+// Markdown, and converts text plus embedded images to EPUB.
 //
 // Usage:
 //
 //	folio [flags] <input.pdf> [more.pdf ...]
 //	folio md [flags] <input.pdf> [more.pdf ...]
+//	folio epub [flags] <input.pdf> [more.pdf ...]
 //
 // Output layout (default): <output>/<stem>/page-NNN.png
 // With --flat:             <output>/<stem>-NNN.png
 // Markdown output:         <output>/<stem>.md
+// EPUB output:             <output>/<stem>.epub
 package main
 
 import (

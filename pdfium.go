@@ -735,12 +735,22 @@ func (d *Document) pageLabels() map[int]string {
 
 // documentTitle reads the PDF metadata title, if present.
 func (d *Document) documentTitle() string {
+	return d.metaText("Title")
+}
+
+// documentAuthor reads the PDF metadata author, if present.
+func (d *Document) documentAuthor() string {
+	return d.metaText("Author")
+}
+
+// metaText reads one /Info metadata value, normalising whitespace.
+func (d *Document) metaText(name string) string {
 	pdfiumMu.Lock()
 	defer pdfiumMu.Unlock()
-	title := readUTF16(func(buf unsafe.Pointer, n uintptr) uintptr {
-		return fpdfGetMetaText(d.doc, "Title", buf, n)
+	value := readUTF16(func(buf unsafe.Pointer, n uintptr) uintptr {
+		return fpdfGetMetaText(d.doc, name, buf, n)
 	})
-	return strings.Join(strings.Fields(title), " ")
+	return strings.Join(strings.Fields(value), " ")
 }
 
 func readUTF16(get func(buf unsafe.Pointer, n uintptr) uintptr) string {

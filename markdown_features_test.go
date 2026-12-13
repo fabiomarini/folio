@@ -93,6 +93,9 @@ func TestBookmarkHeadingsAndPageLabels(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if result.Title != "Doc Title" {
+		t.Errorf("title = %q, want Doc Title", result.Title)
+	}
 	if got := result.PageLabels[1]; got != "i" {
 		t.Errorf("page 1 label = %q, want i", got)
 	}

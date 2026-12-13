@@ -39,6 +39,27 @@ func TestCommandTree(t *testing.T) {
 			t.Errorf("md command is missing --%s", name)
 		}
 	}
+
+	epub, _, err := root.Find([]string{"epub"})
+	if err != nil {
+		t.Fatalf("find epub: %v", err)
+	}
+	if epub == root {
+		t.Fatal("epub is not registered as a subcommand")
+	}
+	wantEPUBFlags := []string{
+		"output", "pages", "tables", "html-tables", "title", "author",
+		"language", "chapter-level", "cover-page", "no-images",
+	}
+	for _, name := range wantEPUBFlags {
+		flag := epub.Flags().Lookup(name)
+		if flag == nil {
+			t.Errorf("epub command is missing --%s", name)
+		}
+	}
+	if flag := epub.Flags().Lookup("cover-page"); flag != nil && flag.DefValue != "1" {
+		t.Errorf("--cover-page default = %q, want 1", flag.DefValue)
+	}
 }
 
 func TestRootHelpListsCommands(t *testing.T) {
@@ -51,7 +72,7 @@ func TestRootHelpListsCommands(t *testing.T) {
 		t.Fatalf("execute --help: %v", err)
 	}
 	help := out.String()
-	for _, want := range []string{"Available Commands:", "md", "--pages", "--output", "--dpi"} {
+	for _, want := range []string{"Available Commands:", "md", "epub", "--pages", "--output", "--dpi"} {
 		if !strings.Contains(help, want) {
 			t.Errorf("root help missing %q:\n%s", want, help)
 		}
@@ -71,6 +92,23 @@ func TestMarkdownHelp(t *testing.T) {
 	for _, want := range []string{"--tables", "--images", "--no-page-markers", "--lib"} {
 		if !strings.Contains(help, want) {
 			t.Errorf("md help missing %q:\n%s", want, help)
+		}
+	}
+}
+
+func TestEPUBHelp(t *testing.T) {
+	root := newRootCmd()
+	var out bytes.Buffer
+	root.SetOut(&out)
+	root.SetErr(&out)
+	root.SetArgs([]string{"epub", "--help"})
+	if err := root.Execute(); err != nil {
+		t.Fatalf("execute epub --help: %v", err)
+	}
+	help := out.String()
+	for _, want := range []string{"--chapter-level", "--cover-page", "--no-images", "--language", "--lib"} {
+		if !strings.Contains(help, want) {
+			t.Errorf("epub help missing %q:\n%s", want, help)
 		}
 	}
 }

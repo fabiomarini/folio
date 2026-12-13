@@ -92,6 +92,10 @@ type MarkdownResult struct {
 	// terminated "<!-- Page N -->" comments unless NoPageMarkers was set.
 	Markdown string
 
+	// Title is the document title, from PDF metadata, a cover-page bookmark,
+	// or the file name, in that order.
+	Title string
+
 	// Pages is the total page count of the document.
 	Pages int
 
@@ -149,6 +153,7 @@ func (d *Document) ExtractMarkdown(opts MarkdownOptions) (MarkdownResult, error)
 	if title == "" {
 		title = titleFromFile(d.path)
 	}
+	result.Title = title
 
 	var imageCounts map[string]int
 	if opts.Images != ImagesOff {

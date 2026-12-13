@@ -1,6 +1,6 @@
 // Package folio rasterizes PDF pages to images and extracts a text-layer PDF
-// to Markdown by driving the PDFium C library directly from Go via purego — no
-// cgo, so it builds with CGO_ENABLED=0 and cross-compiles cleanly.
+// to Markdown or EPUB by driving the PDFium C library directly from Go via
+// purego — no cgo, so it builds with CGO_ENABLED=0 and cross-compiles cleanly.
 //
 // It is a self-contained prototype designed to be embedded later as a library
 // or internal package. The public surface is intentionally small:
@@ -32,6 +32,24 @@
 //	}
 //	fmt.Print(result.Markdown)
 //	fmt.Println(result.PageLabels) // physical page -> printed /PageLabels value
+//
+// EPUB: ExtractEPUB builds a reflowable EPUB 3 book from the same text-layer
+// layout and packages the PDF's embedded images inside it:
+//
+//	book, err := doc.ExtractEPUB(folio.EPUBOptions{
+//	    Pages:        []int{11, 12, 13},
+//	    Tables:       folio.TableHTML,
+//	    ChapterLevel: 2,    // split chapters on H1/H2
+//	    Cover:        true, // add a cover image
+//	    CoverPage:    1,    // 1-based PDF page; 0 defaults to 1
+//	})
+//	os.WriteFile("book.epub", book.Data, 0o644)
+//
+// EPUB output includes an EPUB 3 navigation document plus a toc.ncx fallback,
+// a print-friendly stylesheet (responsive images, bordered tables), and
+// invisible page-break markers for citing the physical PDF page. TeX math is
+// converted to XHTML with superscript/subscript elements and Unicode
+// operators, so it stays readable without MathML support.
 //
 // The extractor classifies the document first with TextSummary/PageTextInfo. A
 // PDF with no usable text layer is rejected with ErrNoTextLayer instead of
@@ -66,9 +84,13 @@
 //
 // CLI:
 //
-//	folio [flags] <input.pdf> [more.pdf ...]    # rasterize (PNG/JPEG)
-//	folio md [flags] <input.pdf> [more.pdf ...] # extract text layer to Markdown
+//	folio [flags] <input.pdf> [more.pdf ...]      # rasterize (PNG/JPEG)
+//	folio md [flags] <input.pdf> [more.pdf ...]   # extract text layer to Markdown
+//	folio epub [flags] <input.pdf> [more.pdf ...] # convert text + images to EPUB
 //
 // "folio md" also accepts --tables=gfm|html|auto (--html-tables is the same as
-// --tables=html), --images=off|embed|sidecar and --image-dir DIR.
+// --tables=html), --images=off|embed|sidecar and --image-dir DIR. "folio epub"
+// accepts --chapter-level, --cover-page (default 1; 0 disables the cover),
+// --no-images, --title, --author and --language in addition to the shared
+// table and page flags.
 package folio
